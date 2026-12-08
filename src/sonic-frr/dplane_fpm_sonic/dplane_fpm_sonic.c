@@ -49,6 +49,8 @@
 #include "zebra/debug.h"
 #include "zebra/interface.h"
 #include "zebra/zebra_dplane.h"
+#include "zebra/zebra_nhg.h"
+#include "zebra/zebra_nhg_private.h"
 #include "zebra/zebra_mpls.h"
 #include "zebra/zebra_router.h"
 #include "zebra/zebra_vrf.h"
@@ -234,6 +236,11 @@ struct fpm_nl_ctx {
 	struct dplane_ctx_list_head ctxqueue;
 	pthread_mutex_t ctxqueue_mutex;
 
+	/* NHG ids whose NH ops should trigger a targeted route replay. */
+	pthread_mutex_t replay_mutex;
+	uint32_t *replay_ids;
+	uint32_t replay_id_count, replay_id_cap;
+
 	/*
 	 * Context that was dequeued but did not fit in obuf, held for retry.
 	 *
@@ -271,6 +278,7 @@ struct fpm_nl_ctx {
 	struct event *t_ribreset;
 	struct event *t_ribwalk;
 	struct event *t_srv6reset;
+	struct event *t_nhg_replay;
 	struct event *t_rmacreset;
 	struct event *t_rmacwalk;
 
@@ -355,6 +363,8 @@ static void fpm_nhg_send(struct event *t);
 static void fpm_nhg_reset(struct event *t);
 static void fpm_rib_send(struct event *t);
 static void fpm_rib_reset(struct event *t);
+static void fpm_nhg_replay(struct event *t);
+static void fpm_nhg_replay_queue(struct fpm_nl_ctx *fnc, uint32_t id);
 static void fpm_rmac_send(struct event *t);
 static void fpm_rmac_reset(struct event *t);
 
@@ -826,6 +836,10 @@ static void fpm_reconnect(struct fpm_nl_ctx *fnc)
 	event_cancel_async(zrouter.master, &fnc->t_ribreset, NULL);
 	event_cancel_async(zrouter.master, &fnc->t_ribwalk, NULL);
 	event_cancel_async(zrouter.master, &fnc->t_srv6reset, NULL);
+	event_cancel_async(zrouter.master, &fnc->t_nhg_replay, NULL);
+	frr_with_mutex (&fnc->replay_mutex) {
+		fnc->replay_id_count = 0;
+	}
 	event_cancel_async(zrouter.master, &fnc->t_rmacreset, NULL);
 	event_cancel_async(zrouter.master, &fnc->t_rmacwalk, NULL);
 
@@ -1291,6 +1305,149 @@ static bool has_srv6_localsid_nexthop(struct zebra_dplane_ctx *ctx)
 			return true;
 
 	return false;
+}
+
+static bool fpm_replay_id_present(const uint32_t *ids, uint32_t n,
+				  uint32_t id)
+{
+	uint32_t i;
+
+	for (i = 0; i < n; i++)
+		if (ids[i] == id)
+			return true;
+	return false;
+}
+
+static bool fpm_replay_id_add(uint32_t **ids, uint32_t *n, uint32_t *cap,
+			      uint32_t id)
+{
+	uint32_t *new_ids;
+	uint32_t new_cap;
+
+	if (fpm_replay_id_present(*ids, *n, id))
+		return true;
+
+	if (*n == *cap) {
+		new_cap = *cap ? *cap * 2 : 8;
+		new_ids = realloc(*ids, new_cap * sizeof(*new_ids));
+		if (!new_ids)
+			return false;
+		*ids = new_ids;
+		*cap = new_cap;
+	}
+
+	(*ids)[(*n)++] = id;
+	return true;
+}
+
+/*
+ * Collect an NHG and everything that depends on it. A member singleton
+ * change affects every parent group built from it.
+ */
+static void fpm_nhg_replay_collect(struct nhg_hash_entry *nhe,
+				   uint32_t **ids, uint32_t *n, uint32_t *cap)
+{
+	struct nhg_connected *dep;
+
+	if (!fpm_replay_id_add(ids, n, cap, nhe->id)) {
+		zlog_err("%s: cannot collect NHG replay id %u", __func__,
+			 nhe->id);
+		return;
+	}
+
+	frr_each (nhg_connected_tree, &nhe->nhg_dependents, dep) {
+		if (dep->nhe)
+			fpm_nhg_replay_collect(dep->nhe, ids, n, cap);
+	}
+}
+
+/*
+ * NH ops change eligibility without necessarily producing a route event.
+ * Replay the routes whose NHG is in the changed dependents closure through
+ * the ordinary route ctx path; fpm_rib_send() handles the replace and
+ * backpressure.
+ */
+static void fpm_nhg_replay(struct event *t)
+{
+	struct fpm_nl_ctx *fnc = EVENT_ARG(t);
+	struct route_node *rn;
+	struct route_table *rt;
+	struct route_entry *re;
+	rib_dest_t *dest;
+	rib_tables_iter_t rt_iter;
+
+	while (true) {
+		uint32_t *pending = NULL;
+		uint32_t *affected = NULL;
+		uint32_t pcount = 0, acount = 0, acap = 0, i;
+		bool have = false, cleared = false;
+
+		frr_with_mutex (&fnc->replay_mutex) {
+			if (fnc->replay_id_count) {
+				have = true;
+				pending = fnc->replay_ids;
+				pcount = fnc->replay_id_count;
+				fnc->replay_ids = NULL;
+				fnc->replay_id_count = 0;
+				fnc->replay_id_cap = 0;
+			}
+		}
+		if (!have)
+			break;
+
+		for (i = 0; i < pcount; i++) {
+			struct nhg_hash_entry *nhe =
+				zebra_nhg_lookup_id(pending[i]);
+
+			if (nhe)
+				fpm_nhg_replay_collect(nhe, &affected, &acount,
+						       &acap);
+		}
+		free(pending);
+
+		rt_iter.state = RIB_TABLES_ITER_S_INIT;
+		while ((rt = rib_tables_iter_next(&rt_iter))) {
+			for (rn = route_top(rt); rn; rn = srcdest_route_next(rn)) {
+				dest = rib_dest_from_rnode(rn);
+				if (!dest || !dest->selected_fib)
+					continue;
+				re = dest->selected_fib;
+				if (!re->nhe)
+					continue;
+				if (fpm_replay_id_present(affected, acount,
+							  re->nhe->id)) {
+					UNSET_FLAG(dest->flags,
+						   RIB_DEST_UPDATE_FPM);
+					cleared = true;
+				}
+			}
+		}
+		free(affected);
+
+		if (cleared)
+			event_add_event(zrouter.master, fpm_rib_send, fnc, 0,
+					&fnc->t_ribwalk);
+	}
+}
+
+static void fpm_nhg_replay_queue(struct fpm_nl_ctx *fnc, uint32_t id)
+{
+	bool ok = false;
+
+	if (id == 0)
+		return;
+
+	frr_with_mutex (&fnc->replay_mutex) {
+		ok = fpm_replay_id_add(&fnc->replay_ids, &fnc->replay_id_count,
+				       &fnc->replay_id_cap, id);
+	}
+	if (!ok) {
+		zlog_err("%s: cannot queue NHG replay id %u", __func__, id);
+		return;
+	}
+
+	event_add_event(zrouter.master, fpm_nhg_replay, fnc, 0,
+			&fnc->t_nhg_replay);
 }
 
 /**
@@ -2905,8 +3062,13 @@ static int fpm_nl_enqueue(struct fpm_nl_ctx *fnc, struct zebra_dplane_ctx *ctx)
 	    && (op == DPLANE_OP_NH_DELETE || op == DPLANE_OP_NH_INSTALL
 		|| op == DPLANE_OP_NH_UPDATE
 		|| op == DPLANE_OP_PIC_CONTEXT_DELETE || op == DPLANE_OP_PIC_CONTEXT_INSTALL
-		|| op == DPLANE_OP_PIC_CONTEXT_UPDATE))
-			return 0;
+		|| op == DPLANE_OP_PIC_CONTEXT_UPDATE)) {
+		if (fnc->use_nhg_fib && fnc->socket != -1 &&
+		    (op == DPLANE_OP_NH_DELETE || op == DPLANE_OP_NH_INSTALL ||
+		     op == DPLANE_OP_NH_UPDATE))
+			fpm_nhg_replay_queue(fnc, dplane_ctx_get_nhe_id(ctx));
+		return 0;
+	}
  
 	/*
 	 * Ignore route from default table, because when mgmt port goes down,
@@ -3845,6 +4007,7 @@ static int fpm_nl_start(struct zebra_dplane_provider *prov)
 	fnc->prov = prov;
 	dplane_ctx_q_init(&fnc->ctxqueue);
 	pthread_mutex_init(&fnc->ctxqueue_mutex, NULL);
+	pthread_mutex_init(&fnc->replay_mutex, NULL);
 
 	/* Set default values. */
 	fnc->use_nhg = true;
@@ -3873,6 +4036,10 @@ static int fpm_nl_finish_early(struct fpm_nl_ctx *fnc)
 	event_cancel(&fnc->t_ribreset);
 	event_cancel(&fnc->t_ribwalk);
 	event_cancel(&fnc->t_srv6reset);
+	event_cancel(&fnc->t_nhg_replay);
+	frr_with_mutex (&fnc->replay_mutex) {
+		fnc->replay_id_count = 0;
+	}
 	event_cancel(&fnc->t_rmacreset);
 	event_cancel(&fnc->t_rmacwalk);
 	event_cancel(&fnc->t_event);
@@ -3900,10 +4067,12 @@ static int fpm_nl_finish_late(struct fpm_nl_ctx *fnc)
 {
 	/* Stop the running thread. */
 	frr_pthread_stop(fnc->fthread, NULL);
+	event_cancel(&fnc->t_nhg_replay);
 
 	/* Free all allocated resources. */
 	pthread_mutex_destroy(&fnc->obuf_mutex);
 	pthread_mutex_destroy(&fnc->ctxqueue_mutex);
+	pthread_mutex_destroy(&fnc->replay_mutex);
 	/*
 	 * Destroy the NHG tables themselves, not just their contents: this is
 	 * the final teardown. It runs after frr_pthread_stop() above, so no
@@ -3916,6 +4085,7 @@ static int fpm_nl_finish_late(struct fpm_nl_ctx *fnc)
 		dplane_ctx_fini(&fnc->stashed_ctx);
 	stream_free(fnc->ibuf);
 	stream_free(fnc->obuf);
+	free(fnc->replay_ids);
 	free(gfnc);
 	gfnc = NULL;
 
